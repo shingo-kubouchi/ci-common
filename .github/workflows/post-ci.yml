@@ -1,0 +1,89 @@
+name: Post CI
+
+on:
+  workflow_call:
+
+permissions: {}
+
+jobs:
+  automerge:
+    runs-on: ubuntu-latest
+    # PR の作成者と、この run を起こした人（github.actor）の両方が Dependabot のときだけ動く。
+    # 人が PR にコミットを push した・Update branch を押した場合、actor はその人になるので動かない
+    if: >-
+      github.event_name == 'pull_request'
+      && github.event.pull_request.user.login == 'dependabot[bot]'
+      && github.actor == 'dependabot[bot]'
+    # 同じ repo の Dependabot PR は 1 つずつマージする（同時マージを避ける）
+    concurrency:
+      group: post-ci-${{ github.repository }}
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Fetch Dependabot metadata
+        id: meta
+        # 書き込み権限を持つジョブで動くため、タグではなくコミット SHA で固定する
+        uses: dependabot/fetch-metadata@25dd0e34f4fe68f24cc83900b1fe3fe149efef98 # v3.1.0
+        with:
+          github-token: ${{ github.token }}
+
+      - name: Decide
+        id: decide
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          UPDATE_TYPE: ${{ steps.meta.outputs.update-type }}
+          ECOSYSTEM: ${{ steps.meta.outputs.package-ecosystem }}
+          DEPS_JSON: ${{ steps.meta.outputs.updated-dependencies-json }}
+        run: |
+          merge=false
+          reason=""
+          # fetch-metadata は最初のコミットしか確認しないため、全コミットが Dependabot の署名付きコミットかを確認する
+          foreign=$(gh api "repos/$REPO/pulls/$PR_NUMBER/commits" --paginate \
+            --jq '[.[] | select(.author.login != "dependabot[bot]" or .commit.verification.verified != true)] | length' \
+            | awk '{s+=$1} END {print s+0}')
+          # 種類が判定できない依存が 1 つでも含まれていたら止める（update-type は判定できた中の最大値のため）
+          unknown=$(printf '%s' "${DEPS_JSON:-[]}" | jq '[.[] | select((.updateType // "") == "")] | length')
+          if [ "$foreign" != 0 ]; then
+            reason="Dependabot 以外のコミット（または署名なしのコミット）が含まれるため"
+          elif [ "$unknown" != 0 ]; then
+            reason="種類を判定できない依存が ${unknown} 件含まれるため"
+          else
+            case "$ECOSYSTEM" in
+              npm_and_yarn|bun)
+                case "$UPDATE_TYPE" in
+                  version-update:semver-patch|version-update:semver-minor) merge=true ;;
+                  *) reason="update-type=${UPDATE_TYPE:-unknown}（major または判定不能）のため" ;;
+                esac ;;
+              github_actions) reason="GitHub Actions の更新は GITHUB_TOKEN でマージできないため" ;;
+              *) reason="自動マージ対象外の ecosystem（${ECOSYSTEM:-unknown}）のため" ;;
+            esac
+          fi
+          echo "merge=$merge" >> "$GITHUB_OUTPUT"
+          echo "reason=$reason" >> "$GITHUB_OUTPUT"
+          echo "ecosystem=${ECOSYSTEM:-unknown} update-type=${UPDATE_TYPE:-unknown} foreign=$foreign unknown=$unknown → merge=$merge $reason"
+
+      - name: Merge (patch / minor)
+        if: steps.decide.outputs.merge == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        # --match-head-commit: CI を通したコミットのままのときだけマージする
+        run: gh pr merge "$PR_URL" --squash --match-head-commit "$HEAD_SHA"
+
+      - name: Label for review
+        if: steps.decide.outputs.merge != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          REASON: ${{ steps.decide.outputs.reason }}
+        run: |
+          echo "${REASON}自動マージしません"
+          # ラベルがない repo でも CI を赤くしない。gh pr edit より安定する REST API を使う
+          gh api -X POST "repos/$REPO/issues/$PR_NUMBER/labels" -f 'labels[]=needs-review' --silent \
+            || echo "::warning::needs-review ラベルを付けられませんでした（ラベル未作成の可能性）"
