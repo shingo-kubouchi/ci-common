@@ -10,14 +10,13 @@ jobs:
     runs-on: ubuntu-latest
     # PR の作成者と、この run を起こした人（github.actor）の両方が Dependabot のときだけ動く。
     # 人が PR にコミットを push した・Update branch を押した場合、actor はその人になるので動かない
+    # GitHub Actions の更新 PR では動かない（PR 側の新しい版の workflow が書き込み権限で動くのを避ける。もともと自動マージしない）
+    # 同時に動いた場合は --match-head-commit と GitHub 側のマージ判定に任せる（失敗は赤く表示される）
     if: >-
       github.event_name == 'pull_request'
       && github.event.pull_request.user.login == 'dependabot[bot]'
       && github.actor == 'dependabot[bot]'
-    # 同じ repo の Dependabot PR は 1 つずつマージする（同時マージを避ける）
-    concurrency:
-      group: post-ci-${{ github.repository }}
-      cancel-in-progress: false
+      && !startsWith(github.head_ref, 'dependabot/github_actions/')
     permissions:
       contents: write
       pull-requests: write
@@ -62,11 +61,14 @@ jobs:
               *) reason="自動マージ対象外の ecosystem（${ECOSYSTEM:-unknown}）のため" ;;
             esac
           fi
-          echo "merge=$merge" >> "$GITHUB_OUTPUT"
-          echo "reason=$reason" >> "$GITHUB_OUTPUT"
+          # 出力に改行が混ざらないようにする
+          reason=$(printf '%s' "$reason" | tr -d '\r\n')
+          printf 'merge=%s\n' "$merge" >> "$GITHUB_OUTPUT"
+          printf 'reason=%s\n' "$reason" >> "$GITHUB_OUTPUT"
           echo "ecosystem=${ECOSYSTEM:-unknown} update-type=${UPDATE_TYPE:-unknown} foreign=$foreign unknown=$unknown → merge=$merge $reason"
 
       - name: Merge (patch / minor)
+        id: merge
         if: steps.decide.outputs.merge == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
@@ -75,13 +77,14 @@ jobs:
         # --match-head-commit: CI を通したコミットのままのときだけマージする
         run: gh pr merge "$PR_URL" --squash --match-head-commit "$HEAD_SHA"
 
+      # マージしない場合と、マージ自体が失敗した場合（判定の失敗を含む）にラベルを付ける。マージの失敗はジョブも赤くなる
       - name: Label for review
-        if: steps.decide.outputs.merge != 'true'
+        if: always() && (steps.decide.outputs.merge != 'true' || steps.merge.outcome == 'failure')
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
-          REASON: ${{ steps.decide.outputs.reason }}
+          REASON: ${{ steps.decide.outputs.reason || '判定またはマージに失敗したため' }}
         run: |
           echo "${REASON}自動マージしません"
           # ラベルがない repo でも CI を赤くしない。gh pr edit より安定する REST API を使う
